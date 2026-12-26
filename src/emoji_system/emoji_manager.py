@@ -50,6 +50,14 @@ class EmojiMaintenanceResult:
     removed_count: int = 0
     available_count: int = 0
     index_backfill_ok: bool = True
+    stopped_on_failures: bool = False
+
+
+class EmojiMaintenanceBusyError(RuntimeError):
+    """表情包库维护任务已在执行时触发的冲突异常。"""
+
+
+MAX_CONSECUTIVE_MAINTENANCE_FAILURES = 3
 MAX_EMOJI_FOR_PROMPT = 20  # 最大允许的表情包描述数量于图片替换的 prompt 中
 RECENT_EMOJI_WINDOW = 2
 MIN_EMOTION_SIMILARITY = 0.5
@@ -258,8 +266,6 @@ class EmojiManager:
         _ensure_directories()
 
         self._emoji_by_hash: Dict[str, MaiEmoji] = {}
-        self._catalog_version: int = 0
-        self._hash_publish_versions: Dict[str, int] = {}
         # 按成功发送顺序记录；重复发送也占一次，最近一次使用重新开始冷却。
         self.recent_emoji_hashes: Deque[str] = deque(maxlen=RECENT_EMOJI_WINDOW)
         self._maintenance_wakeup_event: asyncio.Event = asyncio.Event()
@@ -521,11 +527,12 @@ class EmojiManager:
                 image_record.mark_file_present()
                 session.add(image_record)
 
-    def _scan_registered_emojis(self) -> Tuple[Dict[str, MaiEmoji], int, int, float, float]:
-        """扫描已注册且未禁用的表情包，清理破损记录并返回新的哈希目录。"""
+    def _scan_registered_emojis(self) -> Tuple[Dict[str, MaiEmoji], Set[str], int, int, float, float]:
+        """扫描已注册且未禁用的表情包，清理破损记录并返回新的哈希目录与确认失效的哈希集合。"""
         _ensure_directories()
         started_at = perf_counter()
         catalog: Dict[str, MaiEmoji] = {}
+        removed_hashes: Set[str] = set()
         removed_record_count = 0
         with get_db_session(auto_commit=False) as session:
             # 在数据库中筛选，避免为普通图片和未启用表情构造 ORM 对象。
@@ -539,12 +546,15 @@ class EmojiManager:
             query_elapsed = perf_counter() - started_at
             build_started_at = perf_counter()
             for record in results:
+                record_hash = str(record.image_hash or "").strip()
                 try:
                     if record.no_file_flag or _resolve_existing_emoji_path(record.full_path) is None:
                         logger.warning(
                             f"[数据库] 已注册表情包缺少实际文件，删除破损注册记录: "
                             f"id={record.id}, path={record.full_path}"
                         )
+                        if record_hash:
+                            removed_hashes.add(record_hash)
                         session.delete(record)
                         removed_record_count += 1
                         continue
@@ -557,12 +567,15 @@ class EmojiManager:
                         f"[数据库] 加载表情包记录时出错，将删除异常记录: {e}\n"
                         f"记录ID: {record.id}, 路径: {record.full_path}"
                     )
+                    if record_hash:
+                        removed_hashes.add(record_hash)
                     session.delete(record)
                     removed_record_count += 1
             build_elapsed = perf_counter() - build_started_at
             if removed_record_count > 0:
                 session.commit()
-        return catalog, removed_record_count, len(results), query_elapsed, build_elapsed
+        removed_hashes.difference_update(catalog.keys())
+        return catalog, removed_hashes, removed_record_count, len(results), query_elapsed, build_elapsed
 
     def load_emojis_from_db(self) -> None:
         """
@@ -574,7 +587,7 @@ class EmojiManager:
         started_at = perf_counter()
         logger.debug("[数据库] 开始加载已注册且未禁用的表情包记录...")
         try:
-            catalog, removed_record_count, candidate_count, query_elapsed, build_elapsed = (
+            catalog, _, removed_record_count, candidate_count, query_elapsed, build_elapsed = (
                 self._scan_registered_emojis()
             )
             self._emoji_by_hash = catalog
@@ -797,9 +810,6 @@ class EmojiManager:
         updated = dict(self._emoji_by_hash)
         updated.update(incoming_by_hash)
         self._emoji_by_hash = updated
-        self._catalog_version += 1
-        for file_hash in incoming_by_hash:
-            self._hash_publish_versions[file_hash] = self._catalog_version
 
     def publish_registered_emoji(self, emoji: MaiEmoji) -> None:
         """在主循环中更新刚提交的可发送表情。"""
@@ -811,13 +821,8 @@ class EmojiManager:
         if not targets:
             return
         self._emoji_by_hash = {
-            file_hash: item
-            for file_hash, item in self._emoji_by_hash.items()
-            if file_hash not in targets
+            file_hash: item for file_hash, item in self._emoji_by_hash.items() if file_hash not in targets
         }
-        self._catalog_version += 1
-        for file_hash in targets:
-            self._hash_publish_versions.pop(file_hash, None)
 
     def get_emoji_by_hash_from_db(self, emoji_hash: str) -> Optional[MaiEmoji]:
         """
@@ -964,9 +969,6 @@ class EmojiManager:
                     if new_emoji.file_hash:
                         updated[new_emoji.file_hash] = new_emoji
                     self._emoji_by_hash = updated
-                    self._catalog_version += 1
-                    if new_emoji.file_hash:
-                        self._hash_publish_versions[new_emoji.file_hash] = self._catalog_version
                     schedule_emoji_index(new_emoji.file_hash)
                     logger.info(f"[register_emoji] 成功替换并注册新表情包: {new_emoji.description}")
                     return True
@@ -1116,6 +1118,36 @@ class EmojiManager:
         except Exception as exc:
             logger.error(f"[register_emoji] 标记表情包 VLM 处理状态失败: {exc}")
 
+    def _merge_scanned_catalog(
+        self,
+        catalog_before: Dict[str, MaiEmoji],
+        scanned_catalog: Dict[str, MaiEmoji],
+        removed_hashes: Set[str],
+    ) -> None:
+        """在主事件循环中将单次扫描快照与扫描期间的并发内存变更进行一次增量合并。"""
+        current = self._emoji_by_hash
+        merged: Dict[str, MaiEmoji] = {}
+
+        for file_hash, scanned_emoji in scanned_catalog.items():
+            if file_hash in current:
+                if file_hash not in catalog_before or current[file_hash] is not catalog_before[file_hash]:
+                    merged[file_hash] = current[file_hash]
+                else:
+                    merged[file_hash] = scanned_emoji
+            elif file_hash not in catalog_before:
+                merged[file_hash] = scanned_emoji
+
+        for file_hash, current_emoji in current.items():
+            if file_hash in merged:
+                continue
+            if file_hash not in catalog_before or current_emoji is not catalog_before[file_hash]:
+                merged[file_hash] = current_emoji
+            elif file_hash not in removed_hashes:
+                # 若条目已从数据库注册激活集移除，则同样不保留。
+                continue
+
+        self._emoji_by_hash = merged
+
     async def run_emoji_maintenance_once(
         self,
         *,
@@ -1124,11 +1156,16 @@ class EmojiManager:
         max_candidates: int = 1,
         raise_on_error: bool = False,
         is_periodic: bool = False,
+        reject_if_running: bool = False,
     ) -> EmojiMaintenanceResult:
         """执行单轮表情包目录扫描、完整性校验与语义索引补算。"""
         from .semantic_match import backfill_emoji_index
 
-        async with self._get_maintenance_lock():
+        maintenance_lock = self._get_maintenance_lock()
+        if reject_if_running and maintenance_lock.locked():
+            raise EmojiMaintenanceBusyError("表情包库正在刷新中，请勿重复触发")
+
+        async with maintenance_lock:
             if is_periodic and global_config.emoji.check_interval <= 0:
                 return EmojiMaintenanceResult(available_count=self._emoji_num)
             result = EmojiMaintenanceResult()
@@ -1146,6 +1183,7 @@ class EmojiManager:
                 known_paths = await asyncio.to_thread(self._collect_maintenance_known_paths)
                 logger.info("[emoji_maintenance] Scanning data/emoji for new emojis...")
                 processed = 0
+                consecutive_failures = 0
                 for emoji_file, file_size in await asyncio.to_thread(self._list_maintenance_candidates, known_paths):
                     if processed >= max_candidates:
                         break
@@ -1177,39 +1215,35 @@ class EmojiManager:
                         register_status = "failed"
                     if register_status == "registered":
                         result.registered_count += 1
+                        consecutive_failures = 0
                     elif register_status == "skipped":
                         result.skipped_count += 1
+                        consecutive_failures = 0
                         logger.debug(f"[emoji_maintenance] Emoji already registered, keep file: {emoji_file.name}")
                     else:
                         result.failed_count += 1
+                        consecutive_failures += 1
                         logger.debug(f"[emoji_maintenance] Emoji not registered, keep file: {emoji_file.name}")
                         if max_candidates == 1:
                             # 拒绝替换或处理失败也结束本轮，避免积压文件连续触发模型请求。
+                            break
+                        if consecutive_failures >= MAX_CONSECUTIVE_MAINTENANCE_FAILURES:
+                            result.stopped_on_failures = True
+                            logger.warning(
+                                f"[emoji_maintenance] 连续 {consecutive_failures} 个候选表情注册失败，"
+                                "提前中止本轮剩余候选扫描"
+                            )
                             break
 
             if check_integrity:
                 try:
                     logger.info("[完整性检查] 开始检查表情包文件和注册记录一致性...")
-                    # 扫描在工作线程执行，若期间主循环发布/移除了表情，则重扫避免旧快照覆盖。
-                    installed = False
-                    for _attempt in range(3):
-                        version_before = self._catalog_version
-                        catalog, removed_count, _, _, _ = await asyncio.to_thread(self._scan_registered_emojis)
-                        result.removed_count += removed_count
-                        if self._catalog_version == version_before:
-                            self._emoji_by_hash = catalog
-                            self._catalog_version += 1
-                            installed = True
-                            break
-                    if not installed:
-                        reconciled_count = await self._reconcile_deleted_emojis_from_db()
-                        message = "表情目录在扫描期间持续变更，本轮跳过覆盖内存目录，请稍后重试"
-                        logger.warning(f"[完整性检查] {message}（已同步清理失效内存条目 {reconciled_count} 个）")
-                        if raise_on_error:
-                            raise RuntimeError(
-                                f"{message}（已提交：新注册 {result.registered_count} 个，"
-                                f"清理失效记录 {result.removed_count} 条）"
-                            )
+                    catalog_before = dict(self._emoji_by_hash)
+                    scanned_catalog, removed_hashes, removed_count, _, _, _ = await asyncio.to_thread(
+                        self._scan_registered_emojis
+                    )
+                    result.removed_count += removed_count
+                    self._merge_scanned_catalog(catalog_before, scanned_catalog, removed_hashes)
                     logger.info(
                         f"[完整性检查] 表情包完整性检查完成，删除数据库记录 {result.removed_count} 条，"
                         f"当前可发送表情包 {self._emoji_num} 个"
@@ -1217,12 +1251,9 @@ class EmojiManager:
                 except Exception as e:
                     logger.error(f"[emoji_maintenance] Maintenance task failed: {e}")
                     if raise_on_error:
-                        if "已提交：" not in str(e):
-                            raise RuntimeError(
-                                f"{e}（已提交：新注册 {result.registered_count} 个，"
-                                f"清理失效记录 {result.removed_count} 条）"
-                            ) from e
-                        raise
+                        raise RuntimeError(
+                            f"{e}（新注册 {result.registered_count} 个，清理失效记录 {result.removed_count} 条）"
+                        ) from e
 
             result.available_count = self._emoji_num
             try:
@@ -1231,50 +1262,6 @@ class EmojiManager:
                 result.index_backfill_ok = False
                 logger.exception("补算表情包向量索引失败")
             return result
-
-    def _load_active_registered_hashes(self) -> Set[str]:
-        """读取数据库中仍有效（已注册、未禁用且文件可用）的表情哈希集合。"""
-        active_hashes: Set[str] = set()
-        with get_db_session(auto_commit=False) as session:
-            statement = select(Images.image_hash, Images.full_path).filter_by(
-                image_type=ImageType.EMOJI,
-                is_registered=True,
-                is_banned=False,
-                no_file_flag=False,
-            )
-            for file_hash, raw_path in session.exec(statement).all():
-                if not file_hash:
-                    continue
-                try:
-                    if _resolve_existing_emoji_path(raw_path) is not None:
-                        active_hashes.add(str(file_hash))
-                except Exception as exc:
-                    logger.warning(f"[完整性检查] 跳过路径解析失败的表情记录 hash={file_hash}: {exc}")
-        return active_hashes
-
-    async def _reconcile_deleted_emojis_from_db(self) -> int:
-        """重试耗尽时，仅移除数据库中已失效且未在核对期间被重新发布的内存条目。"""
-        if not self._emoji_by_hash:
-            return 0
-        snapshot_items = dict(self._emoji_by_hash)
-        snapshot_versions = {file_hash: self._hash_publish_versions.get(file_hash, 0) for file_hash in snapshot_items}
-        active_hashes = await asyncio.to_thread(self._load_active_registered_hashes)
-        stale_hashes = {
-            file_hash
-            for file_hash in snapshot_items
-            if file_hash not in active_hashes
-            and self._emoji_by_hash.get(file_hash) is snapshot_items[file_hash]
-            and self._hash_publish_versions.get(file_hash, 0) == snapshot_versions[file_hash]
-        }
-        if not stale_hashes:
-            return 0
-        self._emoji_by_hash = {
-            file_hash: item for file_hash, item in self._emoji_by_hash.items() if file_hash not in stale_hashes
-        }
-        self._catalog_version += 1
-        for file_hash in stale_hashes:
-            self._hash_publish_versions.pop(file_hash, None)
-        return len(stale_hashes)
 
     async def periodic_emoji_maintenance(self) -> None:
         """Run emoji maintenance tasks periodically."""

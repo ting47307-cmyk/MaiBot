@@ -211,24 +211,39 @@ describe('EmojiQuickSettings', () => {
               refreshButton: 'Refresh emoji library',
               refreshing: 'Refreshing…',
               refreshSuccessTitle: 'Emoji library refreshed',
+              refreshPartialTitle: 'Emoji library refreshed (index retry needed)',
               refreshSuccessDescription:
                 'Refresh complete: {{registered}} registered, {{removed}} stale removed, {{available}} available',
+              refreshBackfillWarning: '; vector index backfill failed, please try again later',
             },
           },
         },
       },
       interpolation: { escapeValue: false },
     })
-    hoisted.refreshEmojiLibraryMock.mockResolvedValue({
-      success: true,
-      message: '后端固定中文文案不应直接展示',
-      scanned_candidates: 3,
-      registered_count: 2,
-      skipped_count: 1,
-      failed_count: 0,
-      removed_count: 1,
-      available_count: 20,
-    })
+    hoisted.refreshEmojiLibraryMock
+      .mockResolvedValueOnce({
+        success: true,
+        message: '后端固定中文文案不应直接展示',
+        scanned_candidates: 3,
+        registered_count: 2,
+        skipped_count: 1,
+        failed_count: 0,
+        removed_count: 1,
+        available_count: 20,
+        index_backfill_ok: true,
+      })
+      .mockResolvedValueOnce({
+        success: true,
+        message: '后端固定中文文案不应直接展示',
+        scanned_candidates: 1,
+        registered_count: 0,
+        skipped_count: 0,
+        failed_count: 0,
+        removed_count: 0,
+        available_count: 20,
+        index_backfill_ok: false,
+      })
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
     })
@@ -256,6 +271,16 @@ describe('EmojiQuickSettings', () => {
       expect(hoisted.toastMock).toHaveBeenCalledWith({
         title: 'Emoji library refreshed',
         description: 'Refresh complete: 2 registered, 1 stale removed, 20 available',
+      })
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh emoji library' }))
+
+    await waitFor(() => {
+      expect(hoisted.toastMock).toHaveBeenCalledWith({
+        title: 'Emoji library refreshed (index retry needed)',
+        description:
+          'Refresh complete: 0 registered, 0 stale removed, 20 available; vector index backfill failed, please try again later',
       })
     })
   })

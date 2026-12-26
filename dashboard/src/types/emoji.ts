@@ -121,4 +121,6 @@ export interface EmojiMaintenanceRefreshResponse {
   failed_count: number
   removed_count: number
   available_count: number
+  index_backfill_ok?: boolean
+  stopped_on_failures?: boolean
 }

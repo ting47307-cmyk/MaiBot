@@ -147,6 +147,7 @@ class EmojiMaintenanceRefreshResponse(BaseModel):
     removed_count: int
     available_count: int
     index_backfill_ok: bool = True
+    stopped_on_failures: bool = False
 
 
 def emoji_to_response(image: Images) -> EmojiResponse:

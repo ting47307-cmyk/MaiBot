@@ -78,17 +78,27 @@ export function EmojiQuickSettings({
     mutationFn: () => refreshEmojiLibrary(),
     onSuccess: async (result) => {
       await onRefreshed?.()
+      const partialBackfill = result.index_backfill_ok === false
+      const summaryDescription = t('emojiMaintenance.refreshSuccessDescription', {
+        registered: result.registered_count,
+        removed: result.removed_count,
+        available: result.available_count,
+        defaultValue:
+          '刷新完成：新注册 {{registered}} 个，清理失效记录 {{removed}} 条，当前可用 {{available}} 个',
+      })
       toast({
-        title: t('emojiMaintenance.refreshSuccessTitle', {
-          defaultValue: '表情包库已刷新',
-        }),
-        description: t('emojiMaintenance.refreshSuccessDescription', {
-          registered: result.registered_count,
-          removed: result.removed_count,
-          available: result.available_count,
-          defaultValue:
-            '刷新完成：新注册 {{registered}} 个，清理失效记录 {{removed}} 条，当前可用 {{available}} 个',
-        }),
+        title: partialBackfill
+          ? t('emojiMaintenance.refreshPartialTitle', {
+              defaultValue: '表情包库已刷新（索引待重试）',
+            })
+          : t('emojiMaintenance.refreshSuccessTitle', {
+              defaultValue: '表情包库已刷新',
+            }),
+        description: partialBackfill
+          ? `${summaryDescription}${t('emojiMaintenance.refreshBackfillWarning', {
+              defaultValue: '；向量索引补算失败，可稍后重试',
+            })}`
+          : summaryDescription,
       })
     },
     meta: { suppressErrorToast: true },
